@@ -18,7 +18,10 @@ export PATH="${CUDA_HOME}/bin:$PATH"
 # bindings resolve part of their internal calls to that copy (GrammarMatcher fails / segfaults).
 export CMAKE_ARGS="${CMAKE_ARGS:-} -DCMAKE_SHARED_LINKER_FLAGS=-Wl,-Bsymbolic -DCMAKE_MODULE_LINKER_FLAGS=-Wl,-Bsymbolic"
 cd /opt/xgrammar
-uv build --wheel . --out-dir /opt/xgrammar/wheels/ --verbose
+# No build isolation: build against the chain's apache-tvm-ffi (the runtime one). An isolated
+# build pulls the newest tvm-ffi, whose CMake builds the bindings with C++20 while xgrammar's
+# core is C++17; under -flto -Werror the std::variant mismatch fails as an ODR violation.
+uv build --wheel --no-build-isolation . --out-dir /opt/xgrammar/wheels/ --verbose
 
 # Install the wheel
 # Warning: version number is 0.1.5 even if actual version is 0.1.8, or 0.1.9 due to version.py not being adapted yet: https://github.com/mlc-ai/xgrammar/blob/main/python/xgrammar/version.py
