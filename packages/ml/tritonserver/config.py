@@ -61,6 +61,6 @@ if package:
     package["build_args"] = {
         "TRITON_URL": TRITON_URL,
         "TRITON_TAR": TRITON_TAR,
-        "TRITON_VERSION": os.path.basename(os.path.dirname(TRITON_URL)).lstrip("v"),
+        "TRITON_VERSION": os.path.basename(os.path.dirname(TRITON_URL)).lstrip("v") or TRITON_VERSION,
         "TRITON_CLIENTS": TRITON_CLIENTS,
     }
