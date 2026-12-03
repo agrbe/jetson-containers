@@ -162,6 +162,74 @@ else
     echo "Skipping ONNX Runtime backend: no C/C++ ONNX Runtime in /usr/local or /opt/onnxruntime/install"
 fi
 
+# =============================================================================
+# Backend: PyTorch (built when torch is installed)
+# =============================================================================
+# Serves TorchScript (.pt) and AOT Inductor (.pt2) models from C++, with the
+# torch of the image.
+# find_spec locates the packages without importing them, so this works on a
+# builder without a GPU and does not pay the torch import time.
+find_package_dir() {
+    python3 -c "import importlib.util, os, sys; s = importlib.util.find_spec(sys.argv[1]); print(os.path.dirname(s.origin) if s else '')" "$1"
+}
+TORCH_DIR=$(find_package_dir torch)
+
+if [ -n "${TORCH_DIR}" ]; then
+    # The pip wheel ships the C++ headers and libtorch next to the Python code.
+    if [ ! -f "${TORCH_DIR}/include/torch/script.h" ] || [ ! -f "${TORCH_DIR}/lib/libtorch.so" ]; then
+        echo "ERROR: incomplete torch in ${TORCH_DIR} (needs include/torch/script.h and lib/libtorch.so)"
+        exit 1
+    fi
+    echo "Using torch: ${TORCH_DIR}"
+
+    # The backend links the libraries of the image in place instead of copying
+    # them into backends/pytorch (see the source patch below), so the library
+    # paths may be a list.
+    PYTORCH_LIB_PATHS="${TORCH_DIR}/lib"
+
+    # Torch-TensorRT: linking libtorchtrt_runtime registers its TorchScript ops,
+    # so models compiled with Torch-TensorRT load. Built in when the package is
+    # installed. build.py turns it on with --enable-gpu, and the extra argument
+    # below comes later on the CMake command line, so it wins.
+    TORCHTRT_DIR=$(find_package_dir torch_tensorrt)
+    if [ -n "${TORCHTRT_DIR}" ] && [ -f "${TORCHTRT_DIR}/lib/libtorchtrt_runtime.so" ]; then
+        PYTORCH_TORCHTRT=ON
+        PYTORCH_LIB_PATHS+=";${TORCHTRT_DIR}/lib"
+    else
+        PYTORCH_TORCHTRT=OFF
+    fi
+
+    # TorchVision: the backend only links libtorchvision so its ops (nms,
+    # roi_align...) are registered; the r26.11 sources never define the macro
+    # that would include its headers. That library comes from a C++ (CMake)
+    # build of TorchVision; the pip wheel only has the Python extension
+    # (torchvision/_C.so), which cannot be linked here.
+    PYTORCH_TORCHVISION=OFF
+    for dir in /opt/torchvision/lib /usr/local/lib; do
+        if [ -f "${dir}/libtorchvision.so" ]; then
+            PYTORCH_TORCHVISION=ON
+            PYTORCH_LIB_PATHS+=";${dir}"
+            break
+        fi
+    done
+    echo "PyTorch backend: Torch-TensorRT ${PYTORCH_TORCHTRT}, TorchVision ${PYTORCH_TORCHVISION}"
+
+    # With TRITON_PYTORCH_LIB_PATHS set, the backend skips its Docker-based
+    # build, which copies libtorch out of an NGC PyTorch image.
+    # A list of library paths makes the backend print "TRITON_PYTORCH_ENABLE_TORCHTRT
+    # is on, but ..." even when Torch-TensorRT is found; the warning is harmless.
+    BACKEND_ARGS+=(
+        --backend=pytorch
+        --extra-backend-cmake-arg="pytorch:TRITON_PYTORCH_INCLUDE_PATHS=${TORCH_DIR}/include;${TORCH_DIR}/include/torch/csrc/api/include"
+        --extra-backend-cmake-arg="pytorch:TRITON_PYTORCH_LIB_PATHS=${PYTORCH_LIB_PATHS}"
+        --extra-backend-cmake-arg="pytorch:TRITON_PYTORCH_ENABLE_TORCHTRT=${PYTORCH_TORCHTRT}"
+        --extra-backend-cmake-arg="pytorch:TRITON_PYTORCH_ENABLE_TORCHVISION=${PYTORCH_TORCHVISION}"
+    )
+    BACKENDS+=(pytorch)
+else
+    echo "Skipping PyTorch backend: torch is not installed for $(command -v python3)"
+fi
+
 echo "Backends to build: ${BACKENDS[*]}"
 
 # =============================================================================
@@ -173,6 +241,36 @@ echo "Backends to build: ${BACKENDS[*]}"
 rm -rf "${TRITON_REPO_DIR}"
 git clone --depth 1 --branch "v${TRITON_VERSION}" "${TRITON_REPO}" "${TRITON_REPO_DIR}"
 cd "${TRITON_REPO_DIR}"
+
+# =============================================================================
+# PyTorch backend source patch
+# =============================================================================
+# Without a Docker image, the backend installs a fixed list of libraries from
+# TRITON_PYTORCH_LIB_PATHS into backends/pytorch (PT_LIBS in its CMakeLists).
+# That list matches the NGC PyTorch image, not the pip wheel: libjpeg.so.62,
+# libbackend_with_compiler.so and libaoti_custom_ops.so are not in the torch
+# 2.12 wheel, and the install would fail after the whole core build. The copies
+# would also lose the rpath the wheel uses to find its CUDA libraries, and add
+# ~700 MB of duplicates to the image.
+# The patch empties that list, so the backend links libtorch in place; the
+# rpath of libtriton_pytorch.so is set after the build.
+# build.py only skips its own clone with --no-force-clone; the build folder is
+# new here (it lives in the fresh checkout), so no other clone is stale.
+if [[ " ${BACKENDS[*]} " == *" pytorch "* ]]; then
+    TRITON_RELEASE_BRANCH="r$(sed -n 's/^ *"triton_container_version": "\([^"]*\)",$/\1/p' build.py)"
+    git clone --depth 1 --branch "${TRITON_RELEASE_BRANCH}" \
+        https://github.com/triton-inference-server/pytorch_backend.git "${TRITON_BUILD_DIR}/pytorch"
+    # shellcheck disable=SC2016  # ${...} are CMake variables, matched literally
+    sed -z -i 's|\(  FOREACH(plib ${PT_LIBS})\n    set(PT_LIB_PATHS ${PT_LIB_PATHS} "${TRITON_PYTORCH_LIB_PATHS}/${plib}")\)|  set(PT_LIBS "")\n\1|' \
+        "${TRITON_BUILD_DIR}/pytorch/CMakeLists.txt"
+    # A new backend release may move that block; stop here instead of after
+    # the core build.
+    if ! grep -q '^  set(PT_LIBS "")$' "${TRITON_BUILD_DIR}/pytorch/CMakeLists.txt"; then
+        echo "ERROR: PyTorch backend ${TRITON_RELEASE_BRANCH}: library install block not found, update the patch"
+        exit 1
+    fi
+    BACKEND_ARGS+=(--no-force-clone)
+fi
 
 # =============================================================================
 # Build
@@ -215,6 +313,17 @@ python3 build.py --no-container-build \
         "$@"
 
 # =============================================================================
+# PyTorch backend library paths
+# =============================================================================
+# The backend is installed with rpath $ORIGIN only. Point it at the libraries
+# it links in place (torch, Torch-TensorRT, TorchVision); their own rpaths stay
+# intact and find the rest (CUDA libraries of the wheel, libtorch_cpu...).
+if [[ " ${BACKENDS[*]} " == *" pytorch "* ]]; then
+    patchelf --set-rpath "\$ORIGIN:${PYTORCH_LIB_PATHS//;/:}" \
+        "${TRITON_INSTALL_DIR}/backends/pytorch/libtriton_pytorch.so"
+fi
+
+# =============================================================================
 # Python packages
 # =============================================================================
 # tritonclient is not produced by the server build; the Dockerfile and test.py
@@ -231,11 +340,14 @@ uv pip install "${TRITON_INSTALL_DIR}"/python/triton*.whl
 "${TRITON_INSTALL_DIR}/bin/tritonserver" --help > /dev/null
 ls "${TRITON_INSTALL_DIR}"/backends
 
-# Backends load framework libraries from the image (TensorRT, ONNX Runtime)
-# instead of carrying copies. A library missing from the loader path would only
-# show up when a model loads, so check every backend library now.
+# Backends load framework libraries from the image (TensorRT, ONNX Runtime,
+# PyTorch) instead of carrying copies. A library missing from the loader path
+# would only show up when a model loads, so check every backend library now.
+# Every backend needs libtritonserver.so, which the server process loads from
+# lib/ (rpath $ORIGIN/../lib of bin/tritonserver) before any backend; add that
+# folder so ldd resolves it the same way.
 for lib in "${TRITON_INSTALL_DIR}"/backends/*/libtriton_*.so; do
-    if ldd "${lib}" | grep "not found"; then
+    if LD_LIBRARY_PATH="${TRITON_INSTALL_DIR}/lib:${LD_LIBRARY_PATH:-}" ldd "${lib}" | grep "not found"; then
         echo "ERROR: unresolved libraries in ${lib}"
         exit 1
     fi
@@ -253,7 +365,7 @@ python3 -c 'import tritonclient.grpc, tritonclient.http; print("tritonclient OK"
 #   mkdir -p /opt/tritonserver
 #   TARPACK_PREFIX=/opt/tritonserver tarpack install tritonserver-<version>
 # The tarball holds only this folder: the installed Python packages, the apt
-# runtime libraries and TensorRT/ONNX Runtime are not in it.
+# runtime libraries and TensorRT/ONNX Runtime/torch are not in it.
 # A failed upload does not fail the build.
 twine upload --verbose "${TRITON_INSTALL_DIR}"/python/triton*.whl || \
   echo "failed to upload wheel to ${TWINE_REPOSITORY_URL}"
