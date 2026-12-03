@@ -242,4 +242,22 @@ for lib in "${TRITON_INSTALL_DIR}"/backends/*/libtriton_*.so; do
 done
 python3 -c 'import tritonclient.grpc, tritonclient.http; print("tritonclient OK")'
 
+# =============================================================================
+# Upload
+# =============================================================================
+# Publishes the build so install.sh can skip it next time.
+# twine sends the tritonserver and tritonfrontend wheels to the pip index;
+# tritonclient is not uploaded, since it already comes from PyPI.
+# tarpack stores paths relative to TRITON_INSTALL_DIR and extracts them under
+# TARPACK_PREFIX (/usr/local by default), so the install side must run:
+#   mkdir -p /opt/tritonserver
+#   TARPACK_PREFIX=/opt/tritonserver tarpack install tritonserver-<version>
+# The tarball holds only this folder: the installed Python packages, the apt
+# runtime libraries and TensorRT/ONNX Runtime are not in it.
+# A failed upload does not fail the build.
+twine upload --verbose "${TRITON_INSTALL_DIR}"/python/triton*.whl || \
+  echo "failed to upload wheel to ${TWINE_REPOSITORY_URL}"
+tarpack upload "tritonserver-${TRITON_VERSION}" "${TRITON_INSTALL_DIR}" || \
+  echo "failed to upload tarball"
+
 echo "Triton Server ${TRITON_VERSION} built in $((SECONDS / 60)) min"
