@@ -14,7 +14,7 @@ TRITON_INSTALL_DIR=${TRITON_INSTALL_DIR:-/opt/tritonserver}
 # when several heavy C++ units compile at once.
 BUILD_PARALLEL=${BUILD_PARALLEL:-$(nproc)}
 
-echo "Building Triton Server ${TRITON_VERSION} (backends: tensorrt python ${TRITON_BACKENDS})"
+echo "Building Triton Server ${TRITON_VERSION}"
 
 # =============================================================================
 # Build dependencies
@@ -90,6 +90,7 @@ BACKEND_ARGS=(
     --extra-backend-cmake-arg="tensorrt:NVINFER_LIBRARY=${TENSORRT_HOME}/lib/libnvinfer.so"
     --extra-backend-cmake-arg="tensorrt:NVINFER_PLUGIN_LIBRARY=${TENSORRT_HOME}/lib/libnvinfer_plugin.so"
 )
+BACKENDS=(tensorrt)
 
 # =============================================================================
 # Backend: Python (always built)
@@ -105,6 +106,63 @@ if [ ! -f "${PYTHON_INCLUDE}/Python.h" ]; then
 fi
 
 BACKEND_ARGS+=(--backend=python)
+BACKENDS+=(python)
+
+# =============================================================================
+# Optional backends, in build order: onnxruntime pytorch tensorrtllm vllm
+# =============================================================================
+# Each one is built only when its framework is already installed in the image,
+# so the same script serves any bedrock variant. A framework that is missing
+# skips its backend; one that is present but incomplete stops the build.
+
+# =============================================================================
+# Backend: ONNX Runtime (built when the C/C++ ONNX Runtime is installed)
+# =============================================================================
+# Serves .onnx models with the CUDA and TensorRT execution providers.
+# With TRITON_ONNXRUNTIME_LIB_PATHS set, the backend links the ONNX Runtime of
+# the image. Without it, the backend's CMake tries to build ONNX Runtime from
+# source inside a Docker image, which cannot run in this build.
+# The onnxruntime package installs the C/C++ library and headers to
+# /opt/onnxruntime/install and copies them to /usr/local. The pip wheel alone is
+# not enough: it ships no headers.
+ONNXRUNTIME_HOME=""
+for dir in /usr/local /opt/onnxruntime/install; do
+    if [ -f "${dir}/include/onnxruntime/onnxruntime_c_api.h" ] || [ -f "${dir}/lib/libonnxruntime.so" ]; then
+        ONNXRUNTIME_HOME="${dir}"
+        break
+    fi
+done
+
+if [ -n "${ONNXRUNTIME_HOME}" ]; then
+    # Half an install (headers without the library, or the reverse) is a broken
+    # image, not a missing framework.
+    if [ ! -f "${ONNXRUNTIME_HOME}/include/onnxruntime/onnxruntime_c_api.h" ] || [ ! -f "${ONNXRUNTIME_HOME}/lib/libonnxruntime.so" ]; then
+        echo "ERROR: incomplete ONNX Runtime in ${ONNXRUNTIME_HOME} (needs include/onnxruntime/onnxruntime_c_api.h and lib/libonnxruntime.so)"
+        exit 1
+    fi
+    echo "Using ONNX Runtime home: ${ONNXRUNTIME_HOME} ($(basename "$(readlink -f "${ONNXRUNTIME_HOME}/lib/libonnxruntime.so")"))"
+
+    # build.py enables the TensorRT execution provider in the backend whenever
+    # --enable-gpu is set. ONNX Runtime loads the provider library only when a
+    # model asks for it, so a build without it still works for CUDA and CPU.
+    if [ ! -f "${ONNXRUNTIME_HOME}/lib/libonnxruntime_providers_tensorrt.so" ]; then
+        echo "WARNING: ONNX Runtime has no TensorRT execution provider; models that request it will fail to load"
+    fi
+
+    # In this mode the backend does not copy libonnxruntime.so or its providers
+    # into backends/onnxruntime: they load from ${ONNXRUNTIME_HOME}/lib at run
+    # time (checked by the smoke test below).
+    BACKEND_ARGS+=(
+        --backend=onnxruntime
+        --extra-backend-cmake-arg="onnxruntime:TRITON_ONNXRUNTIME_INCLUDE_PATHS=${ONNXRUNTIME_HOME}/include/onnxruntime"
+        --extra-backend-cmake-arg="onnxruntime:TRITON_ONNXRUNTIME_LIB_PATHS=${ONNXRUNTIME_HOME}/lib"
+    )
+    BACKENDS+=(onnxruntime)
+else
+    echo "Skipping ONNX Runtime backend: no C/C++ ONNX Runtime in /usr/local or /opt/onnxruntime/install"
+fi
+
+echo "Backends to build: ${BACKENDS[*]}"
 
 # =============================================================================
 # Source checkout
@@ -172,6 +230,16 @@ uv pip install "${TRITON_INSTALL_DIR}"/python/triton*.whl
 # The binary starts, every backend folder is in place and the client imports.
 "${TRITON_INSTALL_DIR}/bin/tritonserver" --help > /dev/null
 ls "${TRITON_INSTALL_DIR}"/backends
+
+# Backends load framework libraries from the image (TensorRT, ONNX Runtime)
+# instead of carrying copies. A library missing from the loader path would only
+# show up when a model loads, so check every backend library now.
+for lib in "${TRITON_INSTALL_DIR}"/backends/*/libtriton_*.so; do
+    if ldd "${lib}" | grep "not found"; then
+        echo "ERROR: unresolved libraries in ${lib}"
+        exit 1
+    fi
+done
 python3 -c 'import tritonclient.grpc, tritonclient.http; print("tritonclient OK")'
 
 echo "Triton Server ${TRITON_VERSION} built in $((SECONDS / 60)) min"
