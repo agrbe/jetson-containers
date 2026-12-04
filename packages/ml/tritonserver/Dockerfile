@@ -25,7 +25,7 @@ ARG CUDA_ARCHITECTURES \
 COPY install.sh build.sh /tmp/tritonserver/
 RUN (/tmp/tritonserver/install.sh || /tmp/tritonserver/build.sh) && rm -rf /tmp/tritonserver
 
-ENV PATH="$PATH:/opt/tritonserver/bin"
+ENV PATH="${TRITON_INSTALL_DIR}/bin:${PATH}"
 ENV LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/local/cuda/targets/aarch64-linux/lib"
 
 RUN uv run python -c 'import tritonclient; print("Triton Client verified")'
