@@ -391,6 +391,10 @@ python3 build.py --no-container-build \
         "${BACKEND_ARGS[@]}" \
         "$@"
 
+# The stub embeds Python and must load the libpython used by the venv.
+PYTHON_LIBDIR=$(/opt/venv/bin/python3 -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')
+patchelf --add-rpath "${PYTHON_LIBDIR}" "${TRITON_INSTALL_DIR}/backends/python/triton_python_backend_stub"
+
 # =============================================================================
 # PyTorch backend library paths
 # =============================================================================
