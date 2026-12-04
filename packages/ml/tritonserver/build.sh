@@ -230,6 +230,85 @@ else
     echo "Skipping PyTorch backend: torch is not installed for $(command -v python3)"
 fi
 
+# =============================================================================
+# Backend: TensorRT-LLM (built when tensorrt_llm is installed)
+# =============================================================================
+# Serves TensorRT-LLM engines with in-flight batching and the paged KV cache,
+# through the C++ executor of the installed wheel (Whisper included).
+# build.py clones the TensorRT-LLM mirror of triton-inference-server at the
+# given tag and compiles triton_backend/inflight_batcher_llm: the headers come
+# from that clone and the libraries from the wheel, so the tag has to match the
+# wheel. It is read from the package metadata so a new wheel needs no edit here.
+TRTLLM_DIR=$(find_package_dir tensorrt_llm)
+
+if [ -n "${TRTLLM_DIR}" ]; then
+    # The backend finds these in <site-packages>/tensorrt_llm of the Python
+    # passed below; executorWorker is copied into backends/tensorrtllm.
+    for file in libs/libtensorrt_llm.so libs/libnvinfer_plugin_tensorrt_llm.so bin/executorWorker; do
+        if [ ! -f "${TRTLLM_DIR}/${file}" ]; then
+            echo "ERROR: incomplete tensorrt_llm in ${TRTLLM_DIR} (missing ${file})"
+            exit 1
+        fi
+    done
+
+    # Its FindTensorRT only looks in /usr/local/tensorrt, the same TRT_ROOT that
+    # build.py exports; the TensorRT section above prefers that folder so both
+    # backends link one libnvinfer.
+    if [ "${TENSORRT_HOME}" != /usr/local/tensorrt ]; then
+        echo "ERROR: TensorRT-LLM backend needs TensorRT in /usr/local/tensorrt (found ${TENSORRT_HOME})"
+        exit 1
+    fi
+
+    # Build requirements of inflight_batcher_llm that bedrock gets from other
+    # packages: MPI (C and C++ wrappers), NCCL and the NVML stub to link against.
+    for tool in mpicc mpicxx; do
+        if ! command -v "${tool}" > /dev/null; then
+            echo "ERROR: TensorRT-LLM backend needs MPI (${tool} not found)"
+            exit 1
+        fi
+    done
+    if [ ! -f /usr/include/nccl.h ] && [ ! -f /usr/local/cuda/include/nccl.h ]; then
+        echo "ERROR: TensorRT-LLM backend needs NCCL (nccl.h not found)"
+        exit 1
+    fi
+    if [ ! -f /usr/local/cuda/lib64/stubs/libnvidia-ml.so ]; then
+        echo "ERROR: TensorRT-LLM backend needs the NVML stub (/usr/local/cuda/lib64/stubs/libnvidia-ml.so)"
+        exit 1
+    fi
+
+    # Mirror tags are vX.Y.Z[rcN]; drop a local suffix such as "+jetson".
+    TRTLLM_VERSION=$(python3 -c 'import importlib.metadata as m; print(m.version("tensorrt_llm"))')
+    TRTLLM_TAG="v${TRTLLM_VERSION%%+*}"
+    # Check the tag now: build.py would only fail on it after the core build.
+    if ! git ls-remote --exit-code --tags https://github.com/triton-inference-server/TensorRT-LLM.git "refs/tags/${TRTLLM_TAG}" > /dev/null; then
+        echo "ERROR: tag ${TRTLLM_TAG} (tensorrt_llm ${TRTLLM_VERSION}) not found in triton-inference-server/TensorRT-LLM"
+        exit 1
+    fi
+
+    # build.py sets USE_CXX11_ABI=ON. A wheel built with the old ABI would only
+    # fail at link time (--no-undefined), so follow what libtensorrt_llm exports.
+    if nm -D --defined-only "${TRTLLM_DIR}/libs/libtensorrt_llm.so" | grep -q __cxx11; then
+        TRTLLM_CXX11_ABI=ON
+    else
+        TRTLLM_CXX11_ABI=OFF
+    fi
+    echo "Using tensorrt_llm ${TRTLLM_VERSION}: ${TRTLLM_DIR} (tag ${TRTLLM_TAG}, CXX11 ABI ${TRTLLM_CXX11_ABI})"
+
+    # Python3_EXECUTABLE: the backend locates the wheel in Python3_SITEARCH, so
+    #   CMake must pick the Python that has tensorrt_llm, not another python3.
+    # CMAKE_CUDA_ARCHITECTURES: the backend enables CUDA itself and does not read
+    #   CUDA_ARCH_LIST.
+    BACKEND_ARGS+=(
+        --backend="tensorrtllm:${TRTLLM_TAG}"
+        --extra-backend-cmake-arg="tensorrtllm:Python3_EXECUTABLE=$(python3 -c 'import sys; print(sys.executable)')"
+        --extra-backend-cmake-arg="tensorrtllm:CMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH_LIST// /;}"
+        --extra-backend-cmake-arg="tensorrtllm:USE_CXX11_ABI=${TRTLLM_CXX11_ABI}"
+    )
+    BACKENDS+=(tensorrtllm)
+else
+    echo "Skipping TensorRT-LLM backend: tensorrt_llm is not installed for $(command -v python3)"
+fi
+
 echo "Backends to build: ${BACKENDS[*]}"
 
 # =============================================================================
@@ -324,6 +403,23 @@ if [[ " ${BACKENDS[*]} " == *" pytorch "* ]]; then
 fi
 
 # =============================================================================
+# TensorRT-LLM backend library paths
+# =============================================================================
+# The backend links libtensorrt_llm and its plugins from the wheel, but is
+# installed with rpath $ORIGIN only; NVIDIA's containers cover this with
+# LD_LIBRARY_PATH. Add the wheel's libs/ and TensorRT instead, so the image
+# needs no extra environment.
+# trtllmExecutorWorker is the wheel's executorWorker copied into the backend
+# folder (used in orchestrator mode); its own relative rpath no longer points
+# at the wheel after the copy, so it gets the same paths.
+if [[ " ${BACKENDS[*]} " == *" tensorrtllm "* ]]; then
+    for file in libtriton_tensorrtllm.so trtllmExecutorWorker; do
+        patchelf --set-rpath "\$ORIGIN:${TRTLLM_DIR}/libs:${TENSORRT_HOME}/lib" \
+            "${TRITON_INSTALL_DIR}/backends/tensorrtllm/${file}"
+    done
+fi
+
+# =============================================================================
 # Python packages
 # =============================================================================
 # tritonclient is not produced by the server build; the Dockerfile and test.py
@@ -341,12 +437,14 @@ uv pip install "${TRITON_INSTALL_DIR}"/python/triton*.whl
 ls "${TRITON_INSTALL_DIR}"/backends
 
 # Backends load framework libraries from the image (TensorRT, ONNX Runtime,
-# PyTorch) instead of carrying copies. A library missing from the loader path
-# would only show up when a model loads, so check every backend library now.
+# PyTorch, TensorRT-LLM) instead of carrying copies. A library missing from the
+# loader path would only show up when a model loads, so check every backend
+# library, and the TensorRT-LLM worker, now.
 # Every backend needs libtritonserver.so, which the server process loads from
 # lib/ (rpath $ORIGIN/../lib of bin/tritonserver) before any backend; add that
 # folder so ldd resolves it the same way.
-for lib in "${TRITON_INSTALL_DIR}"/backends/*/libtriton_*.so; do
+for lib in "${TRITON_INSTALL_DIR}"/backends/*/libtriton_*.so "${TRITON_INSTALL_DIR}"/backends/tensorrtllm/trtllmExecutorWorker; do
+    [ -e "${lib}" ] || continue
     if LD_LIBRARY_PATH="${TRITON_INSTALL_DIR}/lib:${LD_LIBRARY_PATH:-}" ldd "${lib}" | grep "not found"; then
         echo "ERROR: unresolved libraries in ${lib}"
         exit 1
@@ -365,7 +463,7 @@ python3 -c 'import tritonclient.grpc, tritonclient.http; print("tritonclient OK"
 #   mkdir -p /opt/tritonserver
 #   TARPACK_PREFIX=/opt/tritonserver tarpack install tritonserver-<version>
 # The tarball holds only this folder: the installed Python packages, the apt
-# runtime libraries and TensorRT/ONNX Runtime/torch are not in it.
+# runtime libraries and TensorRT/ONNX Runtime/torch/tensorrt_llm are not in it.
 # A failed upload does not fail the build.
 twine upload --verbose "${TRITON_INSTALL_DIR}"/python/triton*.whl || \
   echo "failed to upload wheel to ${TWINE_REPOSITORY_URL}"
