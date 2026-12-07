@@ -309,6 +309,18 @@ else
     echo "Skipping TensorRT-LLM backend: tensorrt_llm is not installed for $(command -v python3)"
 fi
 
+# =============================================================================
+# Backend: vLLM (built when vllm is installed)
+# =============================================================================
+# Triton's build.py installs model.py and its utils from the matching backend
+# release. The Python backend runs that code with the vLLM wheel of this image.
+if [ -n "$(find_package_dir vllm)" ]; then
+    BACKEND_ARGS+=(--backend=vllm)
+    BACKENDS+=(vllm)
+else
+    echo "Skipping vLLM backend: vllm is not installed for $(command -v python3)"
+fi
+
 echo "Backends to build: ${BACKENDS[*]}"
 
 # =============================================================================
@@ -426,12 +438,20 @@ fi
 # =============================================================================
 # Python packages
 # =============================================================================
-# tritonclient is not produced by the server build; the Dockerfile and test.py
-# import it, so install the release that matches the server.
-uv pip install "tritonclient[all]==${TRITON_VERSION}"
+TRITON_WHEEL_ARGS=()
+if [[ " ${BACKENDS[*]} " == *" vllm "* ]]; then
+    # The server wheel requests numpy<2. Downgrading the image's NumPy can
+    # break the SciPy used by vLLM during model initialization.
+    VLLM_NUMPY_VERSION=$(python3 -c 'from importlib.metadata import version; print(version("numpy"))')
+    printf 'numpy==%s\n' "${VLLM_NUMPY_VERSION}" > "${TRITON_BUILD_DIR}/numpy-override.txt"
+    TRITON_WHEEL_ARGS+=(--override "${TRITON_BUILD_DIR}/numpy-override.txt")
+fi
+# tritonclient is not produced by the server build; install the release that
+# matches the server for the Dockerfile and test.py.
+uv pip install "${TRITON_WHEEL_ARGS[@]}" "tritonclient[all]==${TRITON_VERSION}"
 # tritonserver (in-process Python API) and tritonfrontend (its HTTP/gRPC
 # frontends) are built with the server; only container builds install them.
-uv pip install "${TRITON_INSTALL_DIR}"/python/triton*.whl
+uv pip install "${TRITON_WHEEL_ARGS[@]}" "${TRITON_INSTALL_DIR}"/python/triton*.whl
 
 # =============================================================================
 # Smoke test
@@ -439,6 +459,11 @@ uv pip install "${TRITON_INSTALL_DIR}"/python/triton*.whl
 # The binary starts, every backend folder is in place and the client imports.
 "${TRITON_INSTALL_DIR}/bin/tritonserver" --help > /dev/null
 ls "${TRITON_INSTALL_DIR}"/backends
+
+# Python-based backends have no shared library for the ldd check below.
+if [[ " ${BACKENDS[*]} " == *" vllm "* ]]; then
+    test -s "${TRITON_INSTALL_DIR}/backends/vllm/model.py"
+fi
 
 # Backends load framework libraries from the image (TensorRT, ONNX Runtime,
 # PyTorch, TensorRT-LLM) instead of carrying copies. A library missing from the
