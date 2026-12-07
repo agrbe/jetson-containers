@@ -20,6 +20,7 @@ Checks the build the way a user would use it, one PASS/FAIL line per check:
                         pytorch        TorchScript x + x on the GPU
                         torchvision    TorchScript calling torchvision::nms
                         tensorrtllm    one-layer Llama generates two known tokens
+                        vllm           one-layer Llama completes a local text prompt
   server features     system shared memory, model unload/load (explicit model
                       control), statistics, trace/log settings, Prometheus metrics
   python API          in-process server from the tritonserver wheel
@@ -52,7 +53,7 @@ import numpy as np
 SHAPE = [1, 4]
 DATA = np.arange(4, dtype=np.float32).reshape(SHAPE)
 # Ensemble is compiled into Triton core. Plugin order follows build.sh.
-BACKEND_ORDER = ("ensemble", "identity", "square", "repeat", "tensorrt", "python", "onnxruntime", "pytorch", "tensorrtllm")
+BACKEND_ORDER = ("ensemble", "identity", "square", "repeat", "tensorrt", "python", "onnxruntime", "pytorch", "tensorrtllm", "vllm")
 
 IO_TEMPLATE = """
 max_batch_size: 0
@@ -332,6 +333,46 @@ def write_llm_model(repo):
     write_model(repo, "tensorrtllm", LLM_CONFIG + engine_path)
 
 
+def write_vllm_model(repo):
+    """Generate Hugging Face weights and a tokenizer for the sequence one, two, three."""
+    from safetensors.numpy import save_file
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, PreTrainedTokenizerFast
+
+    checkpoint = repo.parent / "vllm_checkpoint"
+    hidden, vocab = 128, 32
+    config = LlamaConfig(
+        vocab_size=vocab, hidden_size=hidden, intermediate_size=hidden, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, max_position_embeddings=64,
+        architectures=["LlamaForCausalLM"], tie_word_embeddings=False, dtype="float16",
+    )
+    config.save_pretrained(checkpoint)
+    tokens = ["<unk>", "<s>", "</s>", "one", "two", "three"] + [f"token{i}" for i in range(6, vocab)]
+    tokenizer = Tokenizer(WordLevel({token: i for i, token in enumerate(tokens)}, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, unk_token="<unk>", bos_token="<s>", eos_token="</s>"
+    ).save_pretrained(checkpoint)
+
+    embedding = np.eye(vocab, hidden, dtype=np.float16)
+    norm = np.ones(hidden, dtype=np.float16)
+    weights = {"model.embed_tokens.weight": embedding, "model.norm.weight": norm,
+               "lm_head.weight": np.roll(embedding, 1, axis=0)}
+    for layer in ("input_layernorm", "post_attention_layernorm"):
+        weights[f"model.layers.0.{layer}.weight"] = norm
+    for layer in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                  "mlp.up_proj", "mlp.gate_proj", "mlp.down_proj"):
+        weights[f"model.layers.0.{layer}.weight"] = np.zeros((hidden, hidden), dtype=np.float16)
+    save_file(weights, str(checkpoint / "model.safetensors"), metadata={"format": "pt"})
+
+    engine = dict(model=str(checkpoint), dtype="float16", enforce_eager=True, max_model_len=32,
+                  max_num_seqs=1, gpu_memory_utilization=0.1, kv_cache_memory_bytes=16 * 1024 * 1024)
+    write_model(repo, "vllm", 'backend: "vllm"\ninstance_group [{ kind: KIND_MODEL, count: 1 }]',
+                {"model.json": json.dumps(engine)})
+
+
 def torchscript(module):
     import io
 
@@ -535,6 +576,20 @@ def check_llm(module, client):
     return f"tokens {ids[0, 0].tolist()}"
 
 
+def check_vllm(http_port):
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{http_port}/v2/models/vllm/generate",
+        data=json.dumps({"text_input": "one", "exclude_input_in_output": True,
+                         "parameters": {"temperature": 0.0, "max_tokens": 2}}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        text = json.load(response)["text_output"]
+    if text.strip() != "two three":
+        raise RuntimeError(f"got {text!r}, expected 'two three'")
+    return text
+
+
 def check_system_shared_memory(httpclient, http):
     """identity with input and output in POSIX shared memory instead of the request body."""
     import tritonclient.utils.shared_memory as shm
@@ -644,7 +699,7 @@ def main():
     # --- Backend libraries ------------------------------------------------
     installed = {path.name for path in backends_dir.iterdir() if path.is_dir()}
     for name in BACKEND_ORDER:
-        if name in installed:
+        if name in installed and name != "vllm":  # vLLM runs through the Python backend.
             lib = backends_dir / name / f"libtriton_{name}.so"
             report.run(f"load {name} backend", check_backend_library, install_dir, lib)
     for name in sorted(installed.difference(BACKEND_ORDER)):
@@ -659,6 +714,9 @@ def main():
     if "tensorrtllm" in installed:
         report.run("prepare TensorRT-LLM engine", write_llm_model, repo)
         models.append("tensorrtllm")
+    if "vllm" in installed:
+        report.run("prepare vLLM model", write_vllm_model, repo)
+        models.append("vllm")
 
     command = [
         str(install_dir / "bin" / "tritonserver"),
@@ -736,6 +794,8 @@ def main():
 
         if "tensorrtllm" in models:
             report.run("tensorrtllm (greedy generation)", check_llm, httpclient, http)
+        if "vllm" in models:
+            report.run("vllm (greedy text generation)", check_vllm, http_port)
 
         report.run("system shared memory", check_system_shared_memory, httpclient, http)
         report.run("model control", check_model_control, httpclient, http)
