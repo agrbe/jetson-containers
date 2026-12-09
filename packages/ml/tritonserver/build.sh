@@ -466,7 +466,8 @@ uv pip install "${TRITON_WHEEL_ARGS[@]}" "${TRITON_INSTALL_DIR}"/python/triton*.
 # Smoke test
 # =============================================================================
 # The binary starts, every backend folder is in place and the client imports.
-"${TRITON_INSTALL_DIR}/bin/tritonserver" --help > /dev/null
+# --help prints the usage to stderr and exits 1, so check the text instead.
+"${TRITON_INSTALL_DIR}/bin/tritonserver" --help 2>&1 | grep -q '^Usage: tritonserver'
 ls "${TRITON_INSTALL_DIR}"/backends
 
 # Python-based backends have no shared library for the ldd check below.
