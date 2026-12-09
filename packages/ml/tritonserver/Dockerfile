@@ -22,7 +22,7 @@ ARG CUDA_ARCHITECTURES \
   TRITON_REPO="https://github.com/triton-inference-server/server.git" \
   FORCE_BUILD=off
 
-COPY install.sh build.sh /tmp/tritonserver/
+COPY --chmod=0755 install.sh build.sh /tmp/tritonserver/
 RUN (/tmp/tritonserver/install.sh || /tmp/tritonserver/build.sh) && rm -rf /tmp/tritonserver
 
 ENV PATH="${TRITON_INSTALL_DIR}/bin:${PATH}"
