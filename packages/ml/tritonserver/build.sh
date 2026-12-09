@@ -67,6 +67,15 @@ export CUDA_ARCH_LIST="${CUDA_ARCH_LIST//;/ }"
 # /usr/local/tensorrt comes first because build.py also uses it as TRT_ROOT for
 # the TensorRT-LLM backend: both backends must link the same libnvinfer, or an
 # engine built by one will not load in the other.
+# cudastack's tarball layout splits TensorRT: headers in /usr/include, libs in
+# /usr/local/cuda/targets/<arch>/lib. Gather them in /usr/local/tensorrt, the
+# TRT_ROOT both TensorRT backends expect (tensorrt_llm's wheel does not create it).
+CUDA_TARGET_LIB=/usr/local/cuda/targets/$(uname -m)-linux/lib
+if [ ! -e /usr/local/tensorrt ] && [ -f /usr/include/NvInfer.h ] && [ -f "${CUDA_TARGET_LIB}/libnvinfer.so" ]; then
+    mkdir -p /usr/local/tensorrt/include
+    ln -s /usr/include/Nv*.h /usr/local/tensorrt/include/
+    ln -s "${CUDA_TARGET_LIB}" /usr/local/tensorrt/lib
+fi
 TENSORRT_HOME=""
 for dir in /usr/local/tensorrt /usr/local/cuda/targets/$(uname -m)-linux; do
     if [ -f "${dir}/include/NvInfer.h" ] && [ -f "${dir}/lib/libnvinfer.so" ] && [ -f "${dir}/lib/libnvinfer_plugin.so" ]; then
