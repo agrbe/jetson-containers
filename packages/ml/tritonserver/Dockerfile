@@ -27,7 +27,3 @@ RUN (/tmp/tritonserver/install.sh || /tmp/tritonserver/build.sh) && rm -rf /tmp/
 
 ENV PATH="${TRITON_INSTALL_DIR}/bin:${PATH}"
 ENV LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/local/cuda/targets/aarch64-linux/lib"
-
-RUN uv run python -c 'import tritonclient; print("Triton Client verified")'
-
-RUN uv pip install $(find /usr -name "tensorrt-*-cp310-*-linux_aarch64.whl" -print -quit)
