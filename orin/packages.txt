@@ -42,3 +42,4 @@ nvidia_modelopt:0.48.0
 tensorrt_edgellm:0.10.1
 # --- LLM serving ----------------------------------------------------------
 vllm:0.31.0
+tritonserver             # 2.75.0
